@@ -6470,6 +6470,7 @@
     }
     if (syncUserId && !syncApplying) scheduleSync();
     if (typeof scheduleRemindersSoon === 'function') scheduleRemindersSoon();
+    if (typeof scheduleHomeWidgetUpdate === 'function') scheduleHomeWidgetUpdate();
     if (state.profile && (state.profile.avatarSmallKey || '') !== (state.profile.profilePicture ? state.profile.profilePicture.length + ':' + state.profile.profilePicture.slice(-40) : '')) setTimeout(ensureSmallAvatar, 0);
   }
 
@@ -12533,6 +12534,73 @@ Give concise, specific, practical feedback grounded in the material above when a
     renderDailyTasks();
     switchScreen('dailyquests');
     setTimeout(() => list.classList.remove('animate-in'), 700);
+  }
+
+  // ---------- iPhone Home Screen widget ----------
+  // The widget (ios-widget/ in the iPhone build) shows today's Daily Tasks, the streak and the next
+  // scheduled uploads. The app hands it a small summary whenever its data is saved; the widget
+  // can't read the app's data itself. Tapping the widget opens com.creativeminds.creativeflow://tasks
+  // or ://video/<id>.
+  function homeWidgetPlugin() {
+    return document.documentElement.classList.contains('ios-app') && window.Capacitor && window.Capacitor.Plugins
+      ? window.Capacitor.Plugins.WidgetData || null : null;
+  }
+  // var, not let: save() can run before this part of the script has (while the app starts up).
+  var homeWidgetTimer = null;
+  var lastHomeWidgetSummary = '';
+  function scheduleHomeWidgetUpdate() {
+    if (!homeWidgetPlugin()) return;
+    clearTimeout(homeWidgetTimer);
+    homeWidgetTimer = setTimeout(updateHomeWidget, 800);
+  }
+  function updateHomeWidget() {
+    const plugin = homeWidgetPlugin();
+    if (!plugin || !state) return;
+    try {
+      const today = todayKey();
+      const planner = state.dailyPlanner || {};
+      const ct = planner[today] && planner[today].contentTasks; // read only: tasks are picked when Daily Tasks opens
+      const ids = ct ? ct.ids.filter(findDailyTask) : [];
+      const done = ct ? ids.filter(id => ct.done.includes(id)).length : 0;
+      const uploads = (state.projects || [])
+        .filter(p => !p.published && /^\d{4}-\d{2}-\d{2}$/.test(p.scheduledDate || '') && p.scheduledDate >= today)
+        .sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate))
+        .slice(0, 5)
+        .map(p => ({ id: String(p.id), name: String(p.name || '').slice(0, 80), date: p.scheduledDate }));
+      const summary = JSON.stringify({
+        date: today, done, total: ids.length || DAILY_TASK_COUNT,
+        streak: dailyTaskStreak(), todayComplete: dayTasksComplete(ct), uploads
+      });
+      if (summary === lastHomeWidgetSummary) return;
+      plugin.update({ summary }).then(() => { lastHomeWidgetSummary = summary; }).catch(e => console.warn('Widget update failed', e));
+    } catch (e) { console.warn('Widget update failed', e); }
+  }
+
+  // A tap on the widget: open Daily Tasks or that video, once the app is past sign-in and setup.
+  var pendingWidgetLink = null;
+  function openFromWidget(url) {
+    const m = /^com\.creativeminds\.creativeflow:\/\/(tasks|video\/([^/?#]+))/.exec(String(url || ''));
+    if (!m) return;
+    pendingWidgetLink = { kind: m[2] ? 'video' : 'tasks', id: m[2] ? decodeURIComponent(m[2]) : '' };
+    let tries = 0;
+    const attempt = () => {
+      if (!pendingWidgetLink) return;
+      const notReady = ['splash', 'auth', 'license', 'onboarding'].some(s => document.getElementById('screen-' + s).classList.contains('active'));
+      if (notReady) { if (++tries < 30) setTimeout(attempt, 500); return; }
+      const link = pendingWidgetLink;
+      pendingWidgetLink = null;
+      if (link.kind === 'video' && findProject(link.id)) openProject(link.id);
+      else openDailyQuests();
+    };
+    attempt();
+  }
+  if (homeWidgetPlugin() && window.Capacitor.Plugins.App) {
+    const AppPlugin = window.Capacitor.Plugins.App;
+    AppPlugin.addListener('appUrlOpen', ({ url }) => openFromWidget(url));
+    AppPlugin.getLaunchUrl().then(r => { if (r && r.url) openFromWidget(r.url); }).catch(() => {});
+    // Back from the background (maybe on a new day): refresh the widget.
+    AppPlugin.addListener('resume', () => { lastHomeWidgetSummary = ''; scheduleHomeWidgetUpdate(); });
+    setTimeout(scheduleHomeWidgetUpdate, 1500);
   }
 
   document.getElementById('burgerDailyQuestsBtn').addEventListener('click', () => openDailyQuests());
